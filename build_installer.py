@@ -5,13 +5,13 @@
     python build_installer.py
 
 产物：
-    dist_installer/DeltaHarmonica-Setup-1.0.3.exe   一键安装包（约 60 MB）
-    dist_installer/uninstall.exe                    独立卸载器（约 8 MB，装完后自动复制进安装目录）
+    dist_installer/DeltaHarmonica-Setup-1.0.3.exe   一键安装包（约 71 MB）
+    dist_installer/uninstall.exe                    独立卸载器（约 25 MB，装完后自动复制进安装目录）
 
 工作流程：
     1) 校验 dist/DeltaHarmonica 已由 build_pyinstaller.py 生成
     2) 先把 installer/installer_app.py 打成「无 payload」的小 uninstall.exe
-    3) 把 dist/DeltaHarmonica 压成 payload.zip（deflate，约 49 MB）
+    3) 把 dist/DeltaHarmonica 压成 payload.zip（LZMA，约 22 MB）
     4) 把 payload.zip + uninstall.exe + assets/driver 一起塞进 setup.exe（onefile）
        其中 assets/driver 用于安装时直接调用内置 interception 安装器并做哈希校验
 
@@ -33,11 +33,12 @@ import zipfile
 ROOT = os.path.dirname(os.path.abspath(__file__))
 APP_NAME = "DeltaHarmonica"
 SETUP_NAME = "DeltaHarmonica-Setup"
-VERSION = "0.2.5"
+VERSION = "0.2.9"
 APP_DIR = os.path.join(ROOT, "dist", APP_NAME)
 OUT_DIR = os.path.join(ROOT, "dist_installer")
 PKG_DIR = os.path.join(ROOT, "_pkg")
 MANIFEST = os.path.join(ROOT, "packaging", "app.manifest")
+HOOKS_DIR = os.path.join(ROOT, "packaging", "pyi_hooks")
 ICON = os.path.join(ROOT, "assets", "app.ico")
 
 # 安装器只用 QtCore / QtGui / QtWidgets，其余大模块全部剔掉，
@@ -73,7 +74,9 @@ def make_payload() -> str:
     t0 = time.time()
     count = 0
     raw = 0
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    # LZMA 比 DEFLATE 再小约 22%；安装端用 Python 自带 zipfile（_lzma 已随包）读取，
+    # 用户仍是双击安装，无需额外操作。
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_LZMA) as zf:
         for root, _dirs, files in os.walk(APP_DIR):
             for name in files:
                 path = os.path.join(root, name)
@@ -97,6 +100,8 @@ def build_uninstaller() -> str:
         "--name", "uninstall",
         "--icon", ICON,
         "--paths", ROOT,
+        # 裁剪版 Qt 钩子：安装器只用 Qt Core/Gui/Widgets，不收集未使用的 Qt 大文件
+        "--additional-hooks-dir", HOOKS_DIR,
         # 带上 assets：安装器界面复用主程序主题，需要 app.ico / check.png / arrow_*.png
         "--add-data", f"{os.path.join(ROOT, 'assets')}{sep}assets",
         "--distpath", OUT_DIR,
@@ -120,6 +125,8 @@ def build_setup(payload: str, uninstaller: str) -> str:
         "--name", name,
         "--icon", ICON,
         "--paths", ROOT,
+        # 裁剪版 Qt 钩子：与卸载器同一套精简 Qt 依赖
+        "--additional-hooks-dir", HOOKS_DIR,
         # 带上 assets：安装器界面复用主程序主题，需要 app.ico / check.png / arrow_*.png
         "--add-data", f"{os.path.join(ROOT, 'assets')}{sep}assets",
         "--distpath", OUT_DIR,

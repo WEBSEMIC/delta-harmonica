@@ -94,7 +94,7 @@ class Theme:
     slider_handle: str
     slider_handle_hi: str
 
-    # 悬浮窗（白色玻璃板）
+    # 控制台（白色玻璃板）
     float_top: Rgba
     float_bottom: Rgba
     float_border: Rgba
@@ -590,7 +590,7 @@ QCheckBox::indicator:hover {
     border-color: %ACCENT%;
 }
 
-/* ---- 列表（教程/关于/悬浮窗曲目） ---- */
+/* ---- 列表（教程/关于/控制台曲目） ---- */
 QListWidget {
     background: %CARD%;
     border: 1px solid %BORDER%;
@@ -675,7 +675,7 @@ QTextBrowser {
 """
 
 
-# --- 悬浮窗专用样式（白色玻璃 + 更大的点击区） ------------------------------
+# --- 控制台专用样式（白色玻璃 + 更大的点击区） ------------------------------
 FLOATING_QSS_TEMPLATE = """
 * {
     font-family: "Microsoft YaHei UI", "Segoe UI";

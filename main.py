@@ -4,7 +4,7 @@
 架构：
     core/    纯逻辑（键位映射、曲谱解析、内核注入、热键、配置）—— 不依赖 Qt
     engine/  演奏调度线程（只依赖 QtCore）
-    ui/      主界面 / 悬浮窗 / 编排层（PySide6）
+    ui/      主界面 / 控制台 / 编排层（PySide6）
 """
 
 from __future__ import annotations

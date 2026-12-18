@@ -28,7 +28,7 @@ from core.backends import BACKEND_LABELS
 from core.config import AppConfig, config_path, save_config
 from core.license import AppInfo as LicAppInfo
 from core.hotkeys import (
-    ACTION_BOSS, ACTION_CONSOLE, ACTION_FIELDS, ACTION_LABELS, ACTION_ORDER,
+    ACTION_BOSS, ACTION_FIELDS, ACTION_LABELS, ACTION_ORDER,
     ACTION_PANIC, ACTION_STOP, ACTION_TOGGLE, HotkeyError, parse_binding,
     probe_registration, validate_binding,
 )
@@ -60,6 +60,7 @@ class MainWindow(QMainWindow):
     selfTestRequested = Signal()        # 请求做一次真实键位自检
     driverWizardRequested = Signal()    # 打开驱动安装向导
     libraryChanged = Signal()
+    hotkeyChanged = Signal()            # 主界面热键改动后通知控制器重挂老板键
     themeChanged = Signal(str)          # 保留接口（现在只有亮色，不再触发切换）
     _appInfo = Signal(object)           # 软件管理器的版本/公告（后台线程 -> GUI）
 
@@ -348,8 +349,8 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(HLine())
 
-        # ---- 悬浮窗
-        lay.addWidget(GroupTitle("悬浮窗"))
+        # ---- 控制台
+        lay.addWidget(GroupTitle("控制台"))
         grid2 = QGridLayout()
         grid2.setHorizontalSpacing(10)
         grid2.setVerticalSpacing(7)
@@ -382,10 +383,24 @@ class MainWindow(QMainWindow):
 
         self.chk_auto_hide = QCheckBox("演奏时自动收起控制台（停止 / 暂停 / 播完自动弹回）")
         self.chk_auto_hide.setToolTip(
-            "演奏时控制台会挡住游戏画面。勾上后按播放键约 1 秒自动收起，"
-            "暂停、停止、播完或出错时自动弹回；也可用「隐藏 / 显示控制台」热键随时开关。不勾则全程显示。")
+            "演奏时控制台会挡住游戏画面。勾上后按播放键到设定延迟自动收起，"
+            "暂停、停止、播完或出错时自动弹回；也可用「隐藏 / 显示控制台（老板键）」热键随时开关。不勾则全程显示。")
         lay.addWidget(self.chk_auto_hide)
-        self.chk_pause_hide = QCheckBox("老板键隐藏时暂停演奏")
+
+        delay_row = QHBoxLayout()
+        delay_row.setContentsMargins(24, 0, 0, 0)
+        delay_row.setSpacing(6)
+        lbl_delay = QLabel("自动收起延迟")
+        lbl_delay.setObjectName("Muted")
+        self.spin_auto_delay = make_spin(200, 5000, 900, " ms", 50)
+        self.spin_auto_delay.setToolTip("按播放键后多久收起控制台（200–5000 毫秒）；怕收得太早可以调大")
+        self.chk_auto_hide.toggled.connect(self.spin_auto_delay.setEnabled)
+        delay_row.addWidget(lbl_delay)
+        delay_row.addWidget(self.spin_auto_delay)
+        delay_row.addStretch(1)
+        lay.addLayout(delay_row)
+
+        self.chk_pause_hide = QCheckBox("老板键隐藏控制台时暂停演奏（再按一次恢复并继续）")
         lay.addWidget(self.chk_pause_hide)
 
         lay.addWidget(HLine())
@@ -420,22 +435,6 @@ class MainWindow(QMainWindow):
         self.lbl_hotkey_state.setWordWrap(True)
         lay.addWidget(self.lbl_hotkey_state)
 
-        lay.addWidget(HLine())
-
-        # ---- 软件状态（配色主题已固定为亮色，这里改成版本与更新入口）
-        lay.addWidget(GroupTitle("软件"))
-        ver_row = QHBoxLayout()
-        ver_row.setSpacing(8)
-        self.lbl_version = QLabel(f"版本 {lic.APP_VERSION} · 免费软件")
-        self.lbl_version.setObjectName("Mono")
-        ver_row.addWidget(self.lbl_version, 1)
-        self.btn_update = QPushButton("检查更新")
-        self.btn_update.setObjectName("Ghost")
-        self.btn_update.setToolTip("连接软件管理器读取最新版本（断网也不影响使用）")
-        self.btn_update.clicked.connect(self._check_update)
-        ver_row.addWidget(self.btn_update)
-        lay.addLayout(ver_row)
-
         lay.addStretch(1)
 
         scroll.setWidget(inner)
@@ -447,8 +446,7 @@ class MainWindow(QMainWindow):
         presets = {
             ACTION_TOGGLE: ["Ctrl+Alt+P", "Ctrl+Alt+Space", "Mouse4"],
             ACTION_STOP: ["Ctrl+Alt+S", "Ctrl+Alt+X", "Mouse5"],
-            ACTION_BOSS: ["Ctrl+Alt+H", "Ctrl+Alt+B", "Alt+Shift+H"],
-            ACTION_CONSOLE: ["Ctrl+Alt+W", "Ctrl+Alt+C", "Alt+Shift+W"],
+            ACTION_BOSS: ["Ctrl+Alt+H", "Ctrl+Alt+B", "Alt+Shift+H", "Ctrl+Alt+W"],
             ACTION_PANIC: ["Ctrl+Alt+Q", "Ctrl+Alt+Backspace", "Ctrl+Shift+F12"],
         }.get(action, [])
         for text in presets:
@@ -460,13 +458,32 @@ class MainWindow(QMainWindow):
         edit.set_binding(text)
         self._on_hotkey_changed(text)
 
+    def _set_footer(self, text: str) -> None:
+        """底部状态文字：显示短句，完整内容挂 tooltip 防截断"""
+        self.lbl_footer.setText(text)
+        self.lbl_footer.setToolTip(text)
+
     # ---------------------------------------------------------------- 底部
     def _build_footer(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.lbl_footer = QLabel("战前准备：导入曲谱 → 调好速率与热键 → 启动演奏器")
+        self.lbl_footer = QLabel("准备就绪")
         self.lbl_footer.setObjectName("Muted")
+        self.lbl_footer.setToolTip("战前准备：导入曲谱 → 调好速率与热键 → 启动演奏器")
+        # 状态文字可能较长：允许收缩不撑宽窗口，完整内容看 tooltip
+        self.lbl_footer.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.lbl_footer, 1)
+
+        # 软件版本与检查更新：从设置卡片底部挪到「使用教程」旁边
+        self.lbl_version = QLabel(f"版本 {lic.APP_VERSION} · 免费软件")
+        self.lbl_version.setObjectName("Mono")
+        row.addWidget(self.lbl_version)
+
+        self.btn_update = QPushButton("检查更新")
+        self.btn_update.setObjectName("Ghost")
+        self.btn_update.setToolTip("连接软件管理器读取最新版本（断网也不影响使用）")
+        self.btn_update.clicked.connect(self._check_update)
+        row.addWidget(self.btn_update)
 
         self.btn_tutorial = QPushButton("使用教程")
         self.btn_tutorial.setObjectName("TutorialBtn")
@@ -515,6 +532,8 @@ class MainWindow(QMainWindow):
         self.lbl_opacity.setText(f"{cfg.floating_opacity}%")
         self.chk_pause_hide.setChecked(cfg.pause_on_hide)
         self.chk_auto_hide.setChecked(getattr(cfg, "auto_hide_on_play", True))
+        self.spin_auto_delay.setValue(int(getattr(cfg, "auto_hide_delay_ms", 900) or 900))
+        self.spin_auto_delay.setEnabled(self.chk_auto_hide.isChecked())
         for action, edit in self._hotkey_edits.items():
             edit.set_binding(getattr(cfg, ACTION_FIELDS[action]))
         self._loading = False
@@ -533,6 +552,7 @@ class MainWindow(QMainWindow):
         cfg.floating_opacity = self.slider_opacity.value()
         cfg.pause_on_hide = self.chk_pause_hide.isChecked()
         cfg.auto_hide_on_play = self.chk_auto_hide.isChecked()
+        cfg.auto_hide_delay_ms = int(self.spin_auto_delay.value())
         cfg.theme = "light"        # 只保留亮色，旧配置里的 dark 一并收回
         for action, edit in self._hotkey_edits.items():
             setattr(cfg, ACTION_FIELDS[action], edit.binding)
@@ -685,7 +705,7 @@ class MainWindow(QMainWindow):
         self.pill_backend.style().polish(self.pill_backend)
 
     def library_items(self) -> List[tuple]:
-        """给悬浮窗用的 [(路径, 展示名)]"""
+        """给控制台用的 [(路径, 展示名)]"""
         items = []
         for path in self.cfg.library:
             score = self._scores.get(path)
@@ -809,7 +829,7 @@ class MainWindow(QMainWindow):
             self.table.scrollToBottom()
             self.table.selectRow(self.table.rowCount() - 1)
             self.libraryChanged.emit()
-            self.lbl_footer.setText(f"已导入 {added} 首曲谱")
+            self._set_footer(f"已导入 {added} 首曲谱")
         if errors:
             QMessageBox.warning(self, "部分曲谱未能导入", "\n".join(errors[:12]))
         self._save_quietly()
@@ -856,7 +876,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         if self._import_lua_file(path):
-            self.lbl_footer.setText("Lua 宏已转换并加入曲谱库")
+            self._set_footer("Lua 宏已转换并加入曲谱库")
 
     def _import_lua_file(self, path: str) -> bool:
         """
@@ -876,7 +896,7 @@ class MainWindow(QMainWindow):
 
         stored = self._persist_user_score(path)
         if stored in self.cfg.library:
-            self.lbl_footer.setText("该 Lua 宏已在曲谱库中")
+            self._set_footer("该 Lua 宏已在曲谱库中")
             return True
         try:
             score = load_score(stored, auto_fold=self.chk_fold.isChecked())
@@ -891,7 +911,7 @@ class MainWindow(QMainWindow):
         self.table.scrollToBottom()
         self.table.selectRow(self.table.rowCount() - 1)
         self.libraryChanged.emit()
-        self.lbl_footer.setText(f"已转换并入库：{score.name}（{score.playable_count} 音符）")
+        self._set_footer(f"已转换并入库：{score.name}（{score.playable_count} 音符）")
         self._save_quietly()
         return True
 
@@ -914,7 +934,7 @@ class MainWindow(QMainWindow):
         self.badge_count.setText(f"{self.table.rowCount()} 首")
         self._on_selection_changed()
         self.libraryChanged.emit()
-        self.lbl_footer.setText(f"已从曲谱库移除 {len(names)} 首（不会删除磁盘文件）")
+        self._set_footer(f"已从曲谱库移除 {len(names)} 首（不会删除磁盘文件）")
         self._save_quietly()
 
     def _select_all(self) -> None:
@@ -946,7 +966,7 @@ class MainWindow(QMainWindow):
         try:
             save_config(self.cfg)
             shutil.copyfile(config_path(), path)
-            self.lbl_footer.setText(f"配置已导出：{path}")
+            self._set_footer(f"配置已导出：{path}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "导出失败", str(exc))
 
@@ -1000,6 +1020,7 @@ class MainWindow(QMainWindow):
     def _on_hotkey_changed(self, _text: str = "") -> None:
         self._validate_hotkeys()
         self._save_quietly()
+        self.hotkeyChanged.emit()
 
     def _validate_hotkeys(self) -> tuple[bool, Dict[str, str]]:
         """返回 (是否全部可用, {动作: 错误})，并同步界面提示"""
@@ -1026,9 +1047,10 @@ class MainWindow(QMainWindow):
                 hints.append(f"{text} 被「{ACTION_LABELS[seen[key_sig]]}」与「{ACTION_LABELS[action]}」同时占用")
             else:
                 seen[key_sig] = action
-            occupied_ok, occupied_msg = probe_registration(text)
-            if not occupied_ok:
-                errors[action] = occupied_msg
+            fixed_ok, fixed_msg = probe_registration(text)
+            if not fixed_ok:
+                # 被占用只提醒、不拦启动：该热键先空着，仍可鼠标点击控制台
+                hints.append(f"{fixed_msg}（仅提醒，仍可启动）")
                 continue
             if msg:
                 hints.append(msg)

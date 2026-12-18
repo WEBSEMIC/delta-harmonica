@@ -52,12 +52,13 @@ class AppConfig:
     jitter_min_ms: int = 5                  # 音符间随机延迟下限（毫秒）
     jitter_max_ms: int = 15                 # 音符间随机延迟上限（毫秒）
 
-    # 悬浮窗
+    # 控制台
     fx: int = 20                            # 距离屏幕左边缘像素
     fy: int = 20                            # 距离屏幕上边缘像素
-    pause_on_hide: bool = True              # 老板键隐藏时是否暂停
-    auto_hide_on_play: bool = True           # 演奏时自动收起控制台，停/暂停/播完弹回
-    floating_opacity: int = 100             # 悬浮窗不透明度 60~100
+    pause_on_hide: bool = True              # 老板键隐藏控制台时是否暂停
+    auto_hide_on_play: bool = True          # 演奏时自动收起控制台，停/暂停/播完弹回
+    auto_hide_delay_ms: int = 900           # 开弹后多久收起控制台（毫秒，200~5000）
+    floating_opacity: int = 100             # 控制台不透明度 55~100
 
     # 外观
     theme: str = "light"                    # 只保留亮色；旧配置里的 dark 会在 clamp 时收回
@@ -77,8 +78,7 @@ class AppConfig:
     # 全局热键（字符串格式，如 "Ctrl+Alt+P"；鼠标侧键写作 "Mouse4"/"Mouse5"）
     hotkey_toggle: str = "Ctrl+Alt+P"
     hotkey_stop: str = "Ctrl+Alt+S"
-    hotkey_boss: str = "Ctrl+Alt+H"
-    hotkey_console: str = "Ctrl+Alt+W"
+    hotkey_boss: str = "Ctrl+Alt+H"          # 老板键：隐藏 / 显示控制台（可同时暂停）
     hotkey_panic: str = "Ctrl+Alt+Q"
 
     # ------------------------------------------------------------------
@@ -92,6 +92,10 @@ class AppConfig:
         self.fx = int(max(-2000, min(8000, int(self.fx))))
         self.fy = int(max(-2000, min(8000, int(self.fy))))
         self.floating_opacity = int(max(55, min(100, int(self.floating_opacity))))
+        try:
+            self.auto_hide_delay_ms = int(min(5000, max(200, int(self.auto_hide_delay_ms))))
+        except (TypeError, ValueError):
+            self.auto_hide_delay_ms = 900
         if self.backend not in ("auto", "interception", "vgamepad", "null"):
             self.backend = "auto"
         if self.theme not in ("light",):
@@ -111,6 +115,9 @@ class AppConfig:
 
 _FIELD_NAMES = {f.name for f in fields(AppConfig)}
 
+#: 已废弃的旧配置字段：加载时丢弃，并把清理后的配置回写一次
+_LEGACY_FIELDS = frozenset({"hotkey_console"})
+
 
 def load_config(path: str | None = None) -> AppConfig:
     """读取配置；任何异常都回退默认值并记录日志"""
@@ -118,12 +125,16 @@ def load_config(path: str | None = None) -> AppConfig:
     cfg = AppConfig()
     if not os.path.isfile(path):
         return cfg.clamp()
+    legacy_found = False
     try:
         with open(path, "r", encoding="utf-8-sig") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
             raise ValueError("配置根节点必须是对象")
         for key, value in data.items():
+            if key in _LEGACY_FIELDS:
+                legacy_found = True
+                continue
             if key in _FIELD_NAMES:
                 try:
                     setattr(cfg, key, value)
@@ -131,7 +142,15 @@ def load_config(path: str | None = None) -> AppConfig:
                     log.warning("配置项 %s 赋值失败，使用默认值", key)
     except Exception as exc:  # noqa: BLE001
         log.exception("读取配置失败，使用默认值：%s", exc)
-    return cfg.clamp()
+        return cfg.clamp()
+    cfg = cfg.clamp()
+    if legacy_found:
+        try:
+            save_config(cfg, path)
+            log.info("已清理废弃配置项并回写：%s", path)
+        except Exception:  # noqa: BLE001
+            log.warning("清理废弃配置项失败（不影响本次运行）", exc_info=True)
+    return cfg
 
 
 def save_config(cfg: AppConfig, path: str | None = None) -> None:

@@ -1,5 +1,5 @@
 """
-第二界面：游戏内悬浮控制台（FloatingWidget）
+游戏内控制台（FloatingWidget）
 
 关键实现：
     - FramelessWindowHint + WindowStaysOnTopHint + Qt.Window（占任务栏、可 Alt+Tab）
@@ -28,10 +28,7 @@ from PySide6.QtWidgets import (
 
 from core.config import AppConfig
 from core.license import APP_SHORT
-from core.hotkeys import (
-    ACTION_BOSS, ACTION_CONSOLE, ACTION_FIELDS, ACTION_LABELS, ACTION_PANIC,
-    ACTION_STOP, ACTION_TOGGLE,
-)
+from core.hotkeys import ACTION_FIELDS, ACTION_LABELS, ACTION_ORDER
 
 from .styles import floating_qss, get_theme
 
@@ -63,7 +60,7 @@ class _Grip(QLabel):
         self._offset = QPoint()
         self._dragging = False
         self.setCursor(Qt.OpenHandCursor)
-        self.setToolTip("按住此处拖动悬浮窗位置（自动记忆）")
+        self.setToolTip("按住此处拖动控制台位置（自动记忆）")
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
@@ -108,7 +105,7 @@ class _ScoreList(QListWidget):
 
 
 class FloatingWidget(QWidget):
-    """游戏内悬浮控制台"""
+    """游戏内控制台"""
 
     playPauseRequested = Signal()
     stopRequested = Signal()
@@ -121,6 +118,8 @@ class FloatingWidget(QWidget):
     HEIGHT = 452
     MIN_HEIGHT = 440
     PAGE_SIZE = 10
+    #: 重新置顶的轮询间隔（毫秒）：只在可见时运行，5 秒足够压住全屏切换抢层级
+    TOPMOST_REFRESH_MS = 5000
 
     def __init__(self, cfg: AppConfig, scores: List[Tuple[str, str]], parent=None) -> None:
         super().__init__(parent)
@@ -136,7 +135,7 @@ class FloatingWidget(QWidget):
         # 既不占任务栏也不进 Alt+Tab 循环，用户没法用键盘切回来。
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        # 显示时不抢焦点：开始演奏的一刻若把悬浮窗设为前台，
+        # 显示时不抢焦点：开始演奏的一刻若把控制台设为前台，
         # 注入的音阶键会打进本窗口而不是游戏，口琴就发不出声。
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setFixedWidth(self.WIDTH)
@@ -153,7 +152,7 @@ class FloatingWidget(QWidget):
 
         # 定时把窗口重新顶到最前（游戏切全屏/任务栏抢焦点后仍可见）
         self._topmost_timer = QTimer(self)
-        self._topmost_timer.setInterval(3000)
+        self._topmost_timer.setInterval(self.TOPMOST_REFRESH_MS)
         self._topmost_timer.timeout.connect(self._force_topmost)
 
     # ==================================================================
@@ -252,13 +251,13 @@ class FloatingWidget(QWidget):
         self.lbl_note.setMaximumHeight(15)
         lay.addWidget(self.lbl_note, 0, Qt.AlignLeft)
 
-        # 快捷键表：把四个动作与实际键位都摊开
+        # 快捷键表：把全部动作与实际键位都摊开
         sec2 = QLabel("快捷键")
         sec2.setObjectName("FxSection")
         sec2.setFixedHeight(fm.height() + 6)
         lay.addWidget(sec2)
         self._key_labels = []
-        for action in (ACTION_TOGGLE, ACTION_STOP, ACTION_BOSS, ACTION_CONSOLE, ACTION_PANIC):
+        for action in ACTION_ORDER:
             row = QHBoxLayout()
             row.setSpacing(6)
             name = QLabel(ACTION_LABELS.get(action, action))
@@ -296,15 +295,12 @@ class FloatingWidget(QWidget):
         for label, action in getattr(self, "_key_labels", []):
             text = str(getattr(self._cfg, ACTION_FIELDS.get(action, ""), "") or "")
             label.setText(text or "未设置")
-        toggle_key = str(getattr(self._cfg, ACTION_FIELDS[ACTION_TOGGLE], "") or "")
-        console_key = str(getattr(self._cfg, ACTION_FIELDS[ACTION_CONSOLE], "") or "")
-        hint = f"返回游戏、手持口琴，按 {toggle_key or '播放热键'} 开始"
+        # 键位不在这里重复：底部快捷键表已经列了播放键与老板键
+        hint = "回到游戏、手持口琴，按播放热键开始"
         if getattr(self._cfg, "auto_hide_on_play", True):
-            hint += "\n演奏时本窗自动收起，停止 / 暂停 / 播完自动弹回"
-            if console_key:
-                hint += f"；按 {console_key} 随时唤出"
+            hint += "\n演奏时本窗自动收起，暂停 / 停止 / 播完自动弹回"
         else:
-            hint += "\n（本窗口不设播放按钮：按键必须从游戏里发出去）"
+            hint += "\n本窗口不设播放按钮：演奏键必须从游戏里发出去"
         self.lbl_hint.setText(hint)
         self._fit_size()
 
@@ -440,7 +436,7 @@ class FloatingWidget(QWidget):
         self._center_cursor()
 
     def _center_cursor(self) -> None:
-        """把鼠标归位到悬浮窗中央（用于切到本窗口的瞬间）"""
+        """把鼠标归位到控制台中央（用于切到本窗口的瞬间）"""
         if not self.isVisible():
             return
         center = self.frameGeometry().center()
@@ -453,7 +449,7 @@ class FloatingWidget(QWidget):
             if (QCursor.pos() - center).manhattanLength() > 2:
                 QCursor.setPos(center)
                 log.debug("光标归位补发一次：%s -> %s", center, QCursor.pos())
-            log.debug("光标已归位到悬浮窗中央：%s", center)
+            log.debug("光标已归位到控制台中央：%s", center)
         except Exception:  # noqa: BLE001
             log.debug("光标归位失败", exc_info=True)
 

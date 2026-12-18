@@ -2,7 +2,7 @@
 DeltaHarmonica 安装程序（单文件 setup.exe 的实现）
 
 它做四件事：
-1. 把内置的 payload.zip（= 打包后的 onedir 应用，约 120 MB / 压缩后约 49 MB）解压到目标目录
+1. 把内置的 payload.zip（= 打包后的 onedir 应用，约 68 MB / LZMA 压缩后约 22 MB）解压到目标目录
 2. 创建桌面 / 开始菜单快捷方式
 3. 写「控制面板 → 程序和功能」卸载项，并把自身复制成 <安装目录>\\uninstall.exe
 4. 强制调用内置的 interception 安装器装内核驱动（需重启生效；装完不弹成功/失败窗）
@@ -35,7 +35,7 @@ from typing import Callable, List, Optional
 
 APP_NAME = "DeltaHarmonica"
 DISPLAY_NAME = "我不是琴神-航天乱不乱，鼠鼠说了算"
-APP_VERSION = "0.2.5"
+APP_VERSION = "0.2.9"
 EXE_NAME = "DeltaHarmonica.exe"
 UNINST_NAME = "uninstall.exe"
 
@@ -79,6 +79,10 @@ def payload_path() -> str:
 
 
 def default_target() -> str:
+    # 已安装过就沿用原安装目录（覆盖安装不换位置、不产生第二份）
+    existing = winapi.read_uninstall_value("InstallLocation") or ""
+    if existing and os.path.isfile(os.path.join(existing, EXE_NAME)):
+        return existing
     if winapi.is_admin():
         return os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), APP_NAME)
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -119,12 +123,14 @@ def _write_uninstaller(dest: str) -> None:
     bundled = os.path.join(resource_dir(), UNINST_NAME)
     running = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else ""
     if os.path.isfile(bundled) and os.path.abspath(bundled) != running:
-        shutil.copyfile(bundled, dest)
-        return
-    if not running:
+        src = bundled
+    elif running:
+        src = running
+    else:
         # 源码直跑（不是打包后的 setup）：没有可复制的独立卸载器，交给调用方降级
         raise RuntimeError("源码模式下没有打包好的 uninstall.exe，请先运行 build_installer.py")
-    shutil.copyfile(running, dest)
+    with open(src, "rb") as fh:
+        _write_bytes_with_retry(dest, fh.read())
 
 
 def _running_exe_path() -> str:
@@ -176,6 +182,66 @@ def _schedule_dir_delete(path: str) -> bool:
         return False
 
 
+def _unlink_with_retry(path: str, attempts: int = 12) -> None:
+    """删除旧版本文件；被短暂占用时反复重试，清掉只读属性后仍失败才报错"""
+    last: Optional[OSError] = None
+    for i in range(attempts):
+        if not os.path.exists(path):
+            return
+        try:
+            try:
+                os.chmod(path, 0o666)
+            except OSError:
+                pass
+            os.remove(path)
+            return
+        except OSError as exc:
+            last = exc
+            time.sleep(0.2 * (i + 1))
+    raise InstallError(f"无法替换旧文件 {path}：{last}\n请先关闭占用该文件的程序后重试")
+
+
+def _clean_old_install(target: str, log: Optional[Callable[[str], None]] = None) -> None:
+    """覆盖安装前清掉已知旧版本文件（保留安装目录里其它未知文件）"""
+    removed: List[str] = []
+    for name in (EXE_NAME, UNINST_NAME):
+        path = os.path.join(target, name)
+        if os.path.exists(path):
+            _unlink_with_retry(path)
+            removed.append(name)
+    internal = os.path.join(target, "_internal")
+    if os.path.isdir(internal):
+        ok, leftovers = winapi.remove_tree(internal)
+        if not ok:
+            # 可能仍有句柄未释放：再等一轮重试，仍失败则给出明确文件
+            ok, leftovers = winapi.remove_tree(internal)
+        if not ok:
+            detail = "；".join(leftovers[:3]) or internal
+            raise InstallError(f"无法清理旧版本文件（可能仍在运行）：{detail}\n请关闭相关程序后重试")
+        removed.append("_internal")
+    if removed and log:
+        log("覆盖安装：已清理旧版本 " + "、".join(removed))
+
+
+def _write_bytes_with_retry(path: str, data: bytes, attempts: int = 8) -> None:
+    """写文件遇到占用/只读短暂冲突时重试（覆盖安装时旧 DLL/EXE 句柄释放可能慢一拍）"""
+    last: Optional[OSError] = None
+    for i in range(attempts):
+        try:
+            with open(path, "wb") as fh:
+                fh.write(data)
+            return
+        except OSError as exc:
+            last = exc
+            try:
+                if os.path.exists(path):
+                    os.chmod(path, 0o666)
+            except OSError:
+                pass
+            time.sleep(0.2 * (i + 1))
+    raise InstallError(f"写入 {path} 失败：{last}")
+
+
 def install(
     target: str,
     with_driver: bool,
@@ -224,6 +290,11 @@ def install(
     except OSError as exc:
         raise InstallError(f"目标目录不可写：{exc}") from exc
 
+    # 覆盖安装：先清掉旧版本 exe / 卸载器 / _internal，避免旧 DLL 占用或残留文件
+    if os.path.isfile(os.path.join(target, EXE_NAME)) or os.path.isdir(os.path.join(target, "_internal")):
+        _log("检测到已有安装，按覆盖安装处理")
+        _clean_old_install(target, _log)
+
     _log(f"解压到 {target}")
     with zipfile.ZipFile(src) as zf:
         entries = list(_payload_entries(zf))
@@ -237,8 +308,7 @@ def install(
             if parent and not os.path.isdir(parent):
                 os.makedirs(parent, exist_ok=True)
             data = reader()
-            with open(dest, "wb") as fh:
-                fh.write(data)
+            _write_bytes_with_retry(dest, data)
             done += size
             if done % (2 * 1024 * 1024) < size or done >= total:
                 _p(5 + int(done * 65 / total), f"正在安装：{name}")
@@ -467,6 +537,8 @@ class InstallerDialog(QDialog):
         self.worker = None
         self.thread = None
         self._close_left = 0            # 自动关窗倒计时（秒）
+        self._close_timer: Optional[QTimer] = None
+        self._close_prefix = ""
 
         self.setWindowTitle(("卸载 " if uninstall_mode else "安装 ") + DISPLAY_NAME)
         self.setWindowIcon(make_app_icon())
@@ -718,43 +790,47 @@ class InstallerDialog(QDialog):
                 self._set_status("卸载完成（有提醒）", "warn")
                 QMessageBox.warning(self, "卸载完成，但有提醒", "\n".join(f"· {w}" for w in warns))
                 return
-            self._set_status("卸载完成，窗口即将自动关闭", "ok")
-            self._auto_close(2200)
+            self._auto_close(2200, "卸载完成")
             return
 
         # 安装成功一律不弹窗：驱动装成没装成都不再单独提示（装完要重启，
         # 主界面自己会检测），只把结论写进状态栏。
         if warns:
-            self._set_status(f"安装完成（{len(warns)} 条提醒），共 {human(result['size'])} → {result['target']}", "warn")
+            base = f"安装完成（{len(warns)} 条提醒），共 {human(result['size'])} → {result['target']}"
+            self._set_status(base, "warn")
         else:
-            self._set_status(f"安装完成，共 {human(result['size'])} → {result['target']}", "ok")
-        # 装完自动关掉安装包：用户要的就是「双击、等一会儿、没了、开游戏」。
-        # 有提醒时多留两秒让人看清那句话，其余 2.5 秒后自己消失。
-        self._auto_close(4200 if warns else 2500)
+            base = f"安装完成，共 {human(result['size'])} → {result['target']}"
+            self._set_status(base, "ok")
+        # 装完自动关掉安装包：有提醒时多留两秒让人看清那句话
+        self._auto_close(4200 if warns else 2500, base)
 
-    def _auto_close(self, delay_ms: int) -> None:
+    def _auto_close(self, delay_ms: int, prefix: str = "") -> None:
         """延迟关窗；关窗前把倒计时写进状态栏，避免「它怎么突然没了」"""
         self.btn_go.setEnabled(False)
         self.btn_cancel.setEnabled(False)
         total = max(1, delay_ms // 1000)
         self._close_left = total
+        self._close_prefix = prefix or ("卸载完成" if self.uninstall_mode else "安装完成")
+        self._set_status(f"{self._close_prefix}，{total} 秒后自动关闭", "ok")
+        if self._close_timer is not None:
+            self._close_timer.stop()
+        # 定时器必须挂在 self 上持有引用：局部 QTimer 可能被 GC 回收，导致窗口永远不关
+        self._close_timer = QTimer(self)
+        self._close_timer.setSingleShot(True)
+        self._close_timer.timeout.connect(self._tick_close)
+        self._close_timer.start(1000)
 
-        def tick() -> None:
-            self._close_left -= 1
-            if self._close_left > 0:
-                self._set_status(
-                    f"{'卸载' if self.uninstall_mode else '安装'}完成，{self._close_left} 秒后自动关闭",
-                    "ok")
-                timer.start(1000)
-            else:
-                self.close()
-
-        timer = QTimer(self)
-        timer.setSingleShot(True)
-        timer.timeout.connect(tick)
-        timer.start(1000)
+    def _tick_close(self) -> None:
+        self._close_left -= 1
+        if self._close_left > 0:
+            self._set_status(f"{self._close_prefix}，{self._close_left} 秒后自动关闭", "ok")
+            if self._close_timer is not None:
+                self._close_timer.start(1000)
+        else:
+            self.close()
 
     def _on_failed(self, message: str) -> None:
+        _gui_log(f"{'卸载' if self.uninstall_mode else '安装'}失败：{message}")
         self._finish()
         self._set_status(f"未完成：{message}", "err")
         QMessageBox.critical(self, "未完成", message)

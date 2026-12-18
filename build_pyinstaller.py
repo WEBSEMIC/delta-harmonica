@@ -144,8 +144,12 @@ def build(onefile: bool, admin: bool, obfuscate_src: bool = True) -> int:
         "--exclude-module", "PySide6.QtWebEngineCore",
         "--exclude-module", "PySide6.QtWebEngineWidgets",
         "--exclude-module", "PySide6.QtQuick",
+        "--exclude-module", "PySide6.QtNetwork",
         "--exclude-module", "PySide6.Qt3DCore",
         "--exclude-module", "tkinter",
+        # 裁剪版 Qt 钩子：只收集实际用到的 Qt Core/Gui/Widgets 与精简插件/语言包，
+        # 不整包收集 QtQuick/Qml/Pdf/OpenGL/opengl32sw 等未使用的大文件
+        "--additional-hooks-dir", os.path.join(ROOT, "packaging", "pyi_hooks"),
         "--paths", src_root,
     ]
 

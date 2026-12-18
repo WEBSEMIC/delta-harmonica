@@ -7,7 +7,7 @@
       免费软件不该因为服务器抖一下就启动不了。
     - 结果缓存 6 小时，避免每次开窗都打一次请求。
 
-接口（服务端已部署在 https://cardkey-5pt.pages.dev）：
+接口（服务端已部署在 https://websemic-cardkey.pages.dev）：
     GET /api/client/app?key=SJZ
         -> {ok, key, name, version, download_url, notice, notice_mode,
             paid, force_update, free_features}
@@ -38,11 +38,11 @@ APP_NAME = "我不是琴神-航天乱不乱，鼠鼠说了算"
 #: 短名：窗口标题、任务栏、日志前缀等窄位置用
 APP_SHORT = "我不是琴神"
 #: 本地版本，发版时与 installer_app.APP_VERSION 一起改
-APP_VERSION = "0.2.5"
+APP_VERSION = "0.2.9"
 #: 一句免责：主界面常驻展示
 FREE_NOTICE = "本程序完全免费，如果您是购买来的，那就代表您被骗了。"
-#: 软件管理器站点
-API_BASE = "https://cardkey-5pt.pages.dev"
+#: 软件管理器站点（2026-12-18 起主站迁到 websemic-cardkey.pages.dev）
+API_BASE = "https://websemic-cardkey.pages.dev"
 #: 博客（反馈与建议按钮、关于页「项目主页」都指向它）
 BLOG_HOME = "https://tensormz.pages.dev/"
 #: 本软件的博客文章页

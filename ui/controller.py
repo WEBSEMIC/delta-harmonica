@@ -2,7 +2,7 @@
 应用编排层（AppController）
 
 把三块拼起来：
-    主界面(MainWindow)  <->  悬浮窗(FloatingWidget)  <->  演奏线程(PlaybackWorker)
+    主界面(MainWindow)  <->  控制台(FloatingWidget)  <->  演奏线程(PlaybackWorker)
                                     |
                             全局热键(HotkeyManager)
 
@@ -20,13 +20,15 @@ import time
 from typing import Dict, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from core import config as config_mod
+from core import license as lic
 from core.backends import BaseBackend, NullBackend, create_backend, InterceptionBackend
 from core.config import AppConfig, save_config
 from core.hotkeys import (
-    ACTION_BOSS, ACTION_CONSOLE, ACTION_FIELDS, ACTION_LABELS, ACTION_ORDER,
+    ACTION_BOSS, ACTION_FIELDS, ACTION_LABELS, ACTION_ORDER,
     ACTION_PANIC, ACTION_STOP, ACTION_TOGGLE, HotkeyManager,
 )
 from core.score import Score, ScoreError, load_score
@@ -56,18 +58,20 @@ class AppController(QObject):
         self.backend: Optional[BaseBackend] = None
         self.worker: Optional[PlaybackWorker] = None
         self.hotkeys: Optional[HotkeyManager] = None
+        self.tray: Optional[QSystemTrayIcon] = None
+        self._tray_menu: Optional[QMenu] = None
         self._scores: Dict[str, Score] = {}
-        self._boss_hidden = False
-        self._auto_paused = False
+        self._boss_paused = False       # 老板键隐藏时是否由程序暂停了演奏
         self._reset_on_stop = False
         self._current_path = ""
-        # 控制台自动收起：只有「播放后自己收的」才允许自动弹回；
-        # 用户按热键手动收起的不弹，否则老板键会被自动弹出打脸。
+        # 控制台显隐状态：
+        #   _console_auto_hidden  播放后自动收起的（停/暂停/播完可自动弹回）
+        #   _console_user_hidden  老板键手动收起的（不自动弹，只能再按老板键恢复）
         self._console_auto_hidden = False
         self._console_user_hidden = False
         self._hide_console_timer = QTimer(self)
         self._hide_console_timer.setSingleShot(True)
-        self._hide_console_timer.setInterval(900)
+        self._hide_console_timer.setInterval(int(self.cfg.auto_hide_delay_ms))
         self._hide_console_timer.timeout.connect(self._auto_hide_console)
 
         # 跨线程热键 -> 排队到 GUI 线程处理
@@ -84,7 +88,10 @@ class AppController(QObject):
         self.main.selfTestRequested.connect(self._on_self_test)
         self.main.driverWizardRequested.connect(self._open_driver_wizard)
         self.main.themeChanged.connect(self._on_theme_changed)
+        self.main.hotkeyChanged.connect(self._on_main_hotkeys_changed)
         self.main.show()
+        self._setup_tray()
+        self._register_main_hotkey()
 
         probe = InterceptionBackend.probe()
         log.info("Interception 探测：%s (%s)", probe[0], probe[1])
@@ -94,6 +101,95 @@ class AppController(QObject):
         # 少一次「为什么点了播放没反应」的困惑。（可关闭，不强制）
         if not probe[0]:
             QTimer.singleShot(600, self._maybe_offer_driver_setup)
+
+    # ==================================================================
+    # 托盘与热键生命周期
+    # ==================================================================
+    def _setup_tray(self) -> None:
+        """托盘图标：主界面隐藏后可从托盘恢复或退出（系统无托盘时跳过）"""
+        if self.tray is not None or not QSystemTrayIcon.isSystemTrayAvailable():
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                log.info("系统托盘不可用：主界面老板键仍可隐藏/恢复主界面")
+            return
+        tray = QSystemTrayIcon(self.app.windowIcon(), self)
+        tray.setToolTip(lic.APP_NAME)
+        menu = QMenu()
+        act_toggle = QAction("显示 / 隐藏主界面", menu)
+        act_toggle.triggered.connect(self._toggle_main_window)
+        act_quit = QAction("退出", menu)
+        act_quit.triggered.connect(self._quit_from_tray)
+        menu.addAction(act_toggle)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self.tray = tray
+        self._tray_menu = menu
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason not in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            return
+        if self.floating is not None:
+            if self.floating.isVisible():
+                self.floating.raise_()
+            else:
+                self._toggle_console()
+        else:
+            self._show_main()
+
+    def _quit_from_tray(self) -> None:
+        if self.main is not None:
+            self.main.close()          # 触发 closeEvent 保存配置
+        self.app.quit()
+
+    def _toggle_main_window(self) -> None:
+        """主界面老板键：隐藏 / 恢复主界面（不影响演奏模式下的控制台）"""
+        if self.main is None:
+            return
+        if self.main.isVisible() and not self.main.isMinimized():
+            self.main.hide()
+            log.info("老板键：主界面已隐藏（再按一次或点托盘图标恢复）")
+        else:
+            self._show_main()
+            log.info("老板键：主界面已恢复")
+
+    def _show_main(self) -> None:
+        if self.main is None:
+            return
+        self.main.showNormal()
+        self.main.raise_()
+        self.main.activateWindow()
+
+    def _main_bindings(self) -> Dict[str, str]:
+        key = str(getattr(self.cfg, ACTION_FIELDS[ACTION_BOSS], "") or "")
+        return {ACTION_BOSS: key} if key else {}
+
+    def _start_hotkeys(self, bindings: Dict[str, str]) -> Dict[str, str]:
+        """启动/重载热键线程；复用同一个管理器，先停旧线程再注册，避免互相占用"""
+        if self.hotkeys is None:
+            self.hotkeys = HotkeyManager(lambda action: self._hotkeySignal.emit(action))
+        return self.hotkeys.start(bindings)
+
+    def _stop_hotkeys(self) -> None:
+        if self.hotkeys is not None:
+            self.hotkeys.stop()
+            self.hotkeys = None
+
+    def _register_main_hotkey(self) -> None:
+        """主界面只挂老板键；演奏模式会重载成全部 4 个热键"""
+        bindings = self._main_bindings()
+        if not bindings:
+            self._stop_hotkeys()
+            return
+        errors = self._start_hotkeys(bindings)
+        if errors:
+            log.warning("主界面老板键注册失败：%s", errors)
+
+    def _on_main_hotkeys_changed(self) -> None:
+        """主界面改了热键：演奏模式由启动流程统一重载，这里只刷新主界面老板键"""
+        if self.floating is None:
+            self._register_main_hotkey()
 
     def _maybe_offer_driver_setup(self) -> None:
         """首次遇到「驱动没装」时引导一次，之后不再打扰（可随时点右上角按钮）"""
@@ -150,7 +246,7 @@ class AppController(QObject):
             log.exception("同步内置曲谱失败（不影响手动导入）")
 
     # ==================================================================
-    # 启动悬浮窗（进入演奏模式）
+    # 启动控制台（进入演奏模式）
     # ==================================================================
     def _on_start_requested(self, cfg: AppConfig) -> None:
         if self.main is None:
@@ -167,7 +263,7 @@ class AppController(QObject):
                 "程序会以「空跑」模式运行：界面、曲谱、热键都正常，但不会向游戏发送真实按键。\n\n"
                 "解决办法：安装 interception 驱动（见《使用说明.md》），或改用手柄后端。")
 
-        # 2) 悬浮窗
+        # 2) 控制台
         items = self.main.library_items()
         if not items:
             QMessageBox.warning(self.main, "曲谱库为空", "请先导入至少一首曲谱。")
@@ -175,6 +271,7 @@ class AppController(QObject):
             return
         current = cfg.current_score if cfg.current_score in [p for p, _ in items] else items[0][0]
         self._current_path = current
+        self._boss_paused = False
         self._console_auto_hidden = False
         self._console_user_hidden = False
         self.floating = FloatingWidget(cfg, items)
@@ -185,49 +282,27 @@ class AppController(QObject):
         self.floating.rateChanged.connect(self._on_rate_changed)
         self.floating.positionChanged.connect(self._on_position_changed)
 
-        # 3) 全局热键
+        # 3) 全局热键（把主界面阶段的「仅老板键」重载为全部 4 个）
         bindings = {a: getattr(cfg, ACTION_FIELDS[a]) for a in ACTION_ORDER}
-        self.hotkeys = HotkeyManager(lambda action: self._hotkeySignal.emit(action))
-        errors = self.hotkeys.start(bindings)
-
-        if errors and len(errors) == len([b for b in bindings.values() if b]):
-            # 绝大多数热键都失败，基本是权限/环境问题，直接退回主界面
-            detail = "\n".join(f"· {ACTION_LABELS.get(a, a)}：{m}" for a, m in errors.items())
-            QMessageBox.critical(self.main, "热键注册失败",
-                                 f"无法注册全局热键：\n{detail}\n\n"
-                                 "常见原因：被其他程序占用（如 QQ/微信/录屏软件），或权限不足。\n"
-                                 "建议改用 Ctrl+Alt+字母 组合或鼠标侧键后重试。")
-            self._abort_launch()
-            return
+        errors = self._start_hotkeys(bindings)
 
         if errors:
+            # 热键被占用/注册失败只提醒，不阻止进入演奏：控制台仍可用鼠标操作
             detail = "\n".join(f"· {ACTION_LABELS.get(a, a)}：{m}" for a, m in errors.items())
             QMessageBox.warning(self.main, "部分热键不可用",
-                                f"以下热键注册失败，对应功能只能用鼠标点击悬浮窗：\n{detail}")
+                                f"以下热键注册失败，对应功能只能用鼠标点击控制台：\n{detail}\n\n"
+                                "仅作提醒，已继续进入演奏模式；也可回主界面换一组热键。")
 
         # 4) 切换窗口
         self.main.hide()
         self.floating.show()
-        # 只置顶不抢焦点：此刻若把悬浮窗设为前台，注入的音阶键会打进
-        # 本窗口而不是游戏，演奏就"没有声音"了。悬浮窗已经在任务栏和
+        # 只置顶不抢焦点：此刻若把控制台设为前台，注入的音阶键会打进
+        # 本窗口而不是游戏，演奏就"没有声音"了。控制台已经在任务栏和
         # Alt+Tab 列表里，用户需要操作时点它或 Alt+Tab 切过去即可，
         # 切过去的那一刻光标会自动归位到窗口中央。
         self.floating.raise_()
         self.floating.set_state(STATE_IDLE)
         log.info("进入演奏模式：曲谱=%s 速率=%.2f", self._current_path, cfg.rate)
-
-    def _abort_launch(self) -> None:
-        if self.hotkeys:
-            self.hotkeys.stop()
-            self.hotkeys = None
-        if self.floating:
-            self.floating.hide()
-            self.floating.deleteLater()
-            self.floating = None
-        self._dispose_backend()
-        if self.main:
-            self.main.show()
-            self.main.raise_()
 
     def _dispose_backend(self) -> None:
         if self.backend is not None:
@@ -242,8 +317,20 @@ class AppController(QObject):
     # 播放控制
     # ==================================================================
     def _toggle_play(self) -> None:
-        """播放 / 暂停。暂停 = 停止并归零：不记进度，下次从头播。"""
-        if self.worker is not None and self.worker.isRunning():
+        """播放 / 暂停 / 继续。
+
+        - 老板键暂停中（演奏线程处于暂停态）：按播放键直接继续，并唤出控制台；
+        - 正常演奏中：暂停 = 停止并归零，不记进度，下次从头播。
+        """
+        worker = self.worker
+        if worker is not None and worker.isRunning():
+            if worker.is_paused():
+                self._hide_console_timer.stop()
+                worker.set_paused(False)
+                self._boss_paused = False
+                self._show_console()
+                log.info("已从老板键暂停恢复演奏，并唤出控制台")
+                return
             self._reset_on_stop = True
             self._stop_playback()
             if self.floating is not None:
@@ -258,6 +345,7 @@ class AppController(QObject):
     def _start_playback(self) -> None:
         if self.floating is None:
             return
+        self._sync_auto_hide_delay()
         if self.backend is None:
             self.backend, note = create_backend(self.cfg.backend)
             log.info("重新创建后端：%s", note)
@@ -297,6 +385,13 @@ class AppController(QObject):
     # ------------------------------------------------------------------
     # 控制台显隐
     # ------------------------------------------------------------------
+    def _sync_auto_hide_delay(self) -> None:
+        """把配置里的自动收起延迟（毫秒）应用到计时器"""
+        try:
+            delay = int(getattr(self.cfg, "auto_hide_delay_ms", 900) or 900)
+        except (TypeError, ValueError):
+            delay = 900
+        self._hide_console_timer.setInterval(min(5000, max(200, delay)))
     def _auto_hide_console(self) -> None:
         """演奏开始后自动收起控制台：挡着游戏画面没意义"""
         if self.floating is None or not self.floating.isVisible():
@@ -320,26 +415,39 @@ class AppController(QObject):
         self.floating.raise_()
         log.info("控制台已自动弹出")
 
+    def _show_console(self) -> None:
+        """显示并置顶控制台，同时清掉自动/手动隐藏标记"""
+        if self.floating is None:
+            return
+        self.floating.show()
+        self.floating.raise_()
+        self.floating._force_topmost()
+        self._console_user_hidden = False
+        self._console_auto_hidden = False
+
     def _toggle_console(self) -> None:
-        """只切显隐，不影响演奏（与老板键的唯一区别）"""
+        """老板键：隐藏 / 显示控制台。隐藏时按设置暂停演奏，恢复时继续播放。"""
         if self.floating is None:
             return
         self._hide_console_timer.stop()
         if self.floating.isVisible():
+            if self.cfg.pause_on_hide and self.worker is not None \
+                    and self.worker.isRunning() and not self.worker.is_paused():
+                self.worker.set_paused(True)
+                self._boss_paused = True
             self.floating.hide()
             self._console_user_hidden = True
             self._console_auto_hidden = False
-            self._boss_hidden = True
-            log.info("控制台已手动收起")
+            log.info("老板键：控制台已隐藏%s", "（演奏已暂停）" if self._boss_paused else "")
         else:
-            self.floating.show()
-            self.floating.raise_()
-            self._console_user_hidden = False
-            self._console_auto_hidden = False
-            self._boss_hidden = False
-            log.info("控制台已手动唤出")
+            self._show_console()
+            if self._boss_paused and self.worker is not None and self.worker.isRunning():
+                self.worker.set_paused(False)
+            self._boss_paused = False
+            log.info("老板键：控制台已恢复")
 
     def _stop_playback(self, release: bool = True) -> None:
+        self._boss_paused = False
         worker, self.worker = self.worker, None
         if worker is not None:
             worker.request_stop()
@@ -360,26 +468,22 @@ class AppController(QObject):
         self._exit_to_main()
 
     def _exit_to_main(self) -> None:
-        """销毁悬浮窗、注销热键、显示主界面"""
+        """销毁控制台、注销演奏热键、显示主界面，并重新挂上主界面老板键"""
         self._hide_console_timer.stop()
-        if self.hotkeys:
-            self.hotkeys.stop()
-            self.hotkeys = None
+        self._stop_hotkeys()
         self._dispose_backend()
         if self.floating is not None:
             self.floating.hide()
             self.floating.deleteLater()
             self.floating = None
-        self._boss_hidden = False
-        self._auto_paused = False
+        self._boss_paused = False
         self._console_auto_hidden = False
         self._console_user_hidden = False
         if self.main is not None:
             self.main.cfg.library = [p for p in self.main.cfg.library if os.path.isfile(p)]
             self.main.refresh_library()
-            self.main.show()
-            self.main.raise_()
-            self.main.activateWindow()
+            self._show_main()
+        self._register_main_hotkey()
         log.info("已退出演奏模式，返回主界面")
 
     # ==================================================================
@@ -402,7 +506,7 @@ class AppController(QObject):
                     log.exception("演奏结束时释放按键失败")
             log.info("演奏结束：%s", state)
             # 「暂停」在语义上就是「停下并归零」：线程收尾时发的 stopped
-            # 不要覆盖掉悬浮窗上的「已回到开头」提示
+            # 不要覆盖掉控制台上的「已回到开头」提示
             if state == STATE_STOPPED and self._reset_on_stop:
                 state = "paused"
         if self.floating:
@@ -425,7 +529,7 @@ class AppController(QObject):
             self.worker = None
 
     # ==================================================================
-    # 悬浮窗交互
+    # 控制台交互
     # ==================================================================
     def _on_score_switched(self, path: str) -> None:
         """换曲：立刻停掉当前演奏并归零，等用户按快捷键从新曲开头开始"""
@@ -480,37 +584,12 @@ class AppController(QObject):
             self._stop_playback()
             self._exit_to_main()
         elif action == ACTION_BOSS:
-            self._toggle_boss()
-        elif action == ACTION_CONSOLE:
-            self._toggle_console()
+            if self.floating is not None:
+                self._toggle_console()
+            else:
+                self._toggle_main_window()
         elif action == ACTION_PANIC:
             self._panic()
-
-    def _toggle_boss(self) -> None:
-        if self.floating is None:
-            return
-        self._hide_console_timer.stop()
-        if self.floating.isVisible():
-            # 隐藏：按用户设置决定是否暂停
-            if self.cfg.pause_on_hide and self.worker is not None and self.worker.isRunning() \
-                    and not self.worker.is_paused():
-                self.worker.set_paused(True)
-                self._auto_paused = True
-            self.floating.hide()
-            self._boss_hidden = True
-            self._console_user_hidden = True
-            self._console_auto_hidden = False
-            log.info("老板键：悬浮窗已隐藏%s", "（演奏已暂停）" if self._auto_paused else "")
-        else:
-            self.floating.show()
-            self.floating._force_topmost()
-            self._boss_hidden = False
-            self._console_user_hidden = False
-            self._console_auto_hidden = False
-            if self._auto_paused and self.worker is not None and self.worker.isRunning():
-                self.worker.set_paused(False)
-            self._auto_paused = False
-            log.info("老板键：悬浮窗已恢复")
 
     def _panic(self) -> None:
         """紧急终止：立刻停线程并清空所有按键状态"""
@@ -564,9 +643,10 @@ class AppController(QObject):
 
     def _on_quit(self) -> None:
         log.info("程序退出，清理资源")
-        if self.hotkeys:
-            self.hotkeys.stop()
-            self.hotkeys = None
+        self._stop_hotkeys()
+        if self.tray is not None:
+            self.tray.hide()
+            self.tray = None
         self._stop_playback(release=False)
         self._dispose_backend()
         time.sleep(0.05)

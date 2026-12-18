@@ -34,24 +34,21 @@ ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 # 动作名（与 UI / 配置字段一一对应）
 ACTION_TOGGLE = "toggle"   # 播放 / 暂停
 ACTION_STOP = "stop"       # 停止演奏并返回主界面
-ACTION_BOSS = "boss"       # 隐藏 / 显示悬浮窗（老板键，可连带暂停）
-ACTION_CONSOLE = "console" # 只切悬浮窗显隐，不动演奏
+ACTION_BOSS = "boss"       # 隐藏 / 显示控制台（老板键；隐藏时可按设置暂停）
 ACTION_PANIC = "panic"     # 紧急终止：清空所有按键状态
 ACTION_LABELS = {
     ACTION_TOGGLE: "播放 / 暂停",
     ACTION_STOP: "停止演奏",
-    ACTION_BOSS: "隐藏 / 显示悬浮窗（老板键）",
-    ACTION_CONSOLE: "隐藏 / 显示控制台",
+    ACTION_BOSS: "隐藏 / 显示控制台（老板键）",
     ACTION_PANIC: "紧急终止（清空按键）",
 }
-ACTION_ORDER = (ACTION_TOGGLE, ACTION_STOP, ACTION_BOSS, ACTION_CONSOLE, ACTION_PANIC)
+ACTION_ORDER = (ACTION_TOGGLE, ACTION_STOP, ACTION_BOSS, ACTION_PANIC)
 
 # 配置字段名映射
 ACTION_FIELDS = {
     ACTION_TOGGLE: "hotkey_toggle",
     ACTION_STOP: "hotkey_stop",
     ACTION_BOSS: "hotkey_boss",
-    ACTION_CONSOLE: "hotkey_console",
     ACTION_PANIC: "hotkey_panic",
 }
 
